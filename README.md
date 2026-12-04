@@ -89,6 +89,26 @@ Everything depends on the `LLMClient` protocol in `llm_review/client.py`.
 model, use `AnthropicLLMClient`, or add an OpenAI client with the same
 `complete(system, user)` method — no other file changes.
 
+## Choosing the model per review
+
+The Dashboard has a **Review model** picker, sent with each review:
+
+| Choice | Needs | Notes |
+|---|---|---|
+| Qwen2.5-Coder (Ollama) | Ollama reachable from the backend | Default when `GET /api/submission/llm-options` reports it available |
+| Claude | The user's own Anthropic API key | Pasted in the Dashboard, sent with that review only, never stored or logged. The server's `ANTHROPIC_API_KEY` is never used for a user-picked review |
+| Mock | Nothing | Offline demo output |
+
+With Qwen selected, **Fall back to Claude if Qwen is unreachable** wraps it in
+`FallbackLLMClient`: if Ollama can't be reached (or the model isn't pulled),
+that review is answered by Claude with the user's key, and the result says so
+(`llm_fallback_used`). Requests without `llm_provider` behave exactly as before
+(`$LLM_CLIENT`).
+
+The backend reaches Ollama at `$OLLAMA_HOST` (default `http://localhost:11434`).
+Only point it at a private network the backend is already on. See below for
+why port 11434 must never be exposed publicly.
+
 ## External access to the local model
 
 `llm_review/api.py` is a **standalone Flask app**, separate from

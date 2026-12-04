@@ -4,11 +4,12 @@ import {
   connectGithub,
   createSubmission,
   getGithubStatus,
+  getLlmOptions,
   listGithubPulls,
   listGithubRepos,
   submitPullRequest,
 } from '../api'
-import type { GithubPullRequest, GithubRepo, Submission } from '../api'
+import type { GithubPullRequest, GithubRepo, LlmChoice, LlmOptions, LlmProvider, Submission } from '../api'
 import { useAuth } from '../AuthContext'
 import BrandIcon from '../BrandIcon'
 import ThemeToggle from '../ThemeToggle'
@@ -34,6 +35,97 @@ const SEVERITY_DOT: Record<string, string> = {
   high: 'var(--high)',
   medium: 'var(--medium)',
   low: 'var(--low)',
+}
+
+const PROVIDER_LABELS: Record<LlmProvider, string> = {
+  ollama: 'Qwen2.5-Coder (Ollama)',
+  anthropic: 'Claude (your API key)',
+  mock: 'Mock reviewer (offline demo)',
+}
+
+/** Why the current model choice can't be submitted yet, or null if it can. */
+function llmBlockReason(llm: LlmChoice | undefined): string | null {
+  if (!llm) return null
+  const needsKey = llm.provider === 'anthropic' || (llm.provider === 'ollama' && llm.fallbackToClaude)
+  if (needsKey && !llm.anthropicApiKey?.trim()) return 'Enter your Anthropic API key to use Claude.'
+  return null
+}
+
+interface LlmPickerProps {
+  options: LlmOptions | null
+  value: LlmChoice | undefined
+  onChange: (value: LlmChoice) => void
+}
+
+function LlmPicker({ options, value, onChange }: LlmPickerProps) {
+  if (!value) {
+    return (
+      <p className="finding-meta" role="status">
+        Checking available review models…
+      </p>
+    )
+  }
+
+  const ollamaAvailable = options?.providers.ollama.available ?? false
+  const showKey = value.provider === 'anthropic' || (value.provider === 'ollama' && value.fallbackToClaude)
+
+  return (
+    <div className="github-section llm-picker">
+      <label>
+        Review model
+        <select
+          value={value.provider}
+          onChange={(e) => onChange({ ...value, provider: e.target.value as LlmProvider })}
+        >
+          <option value="ollama">
+            {PROVIDER_LABELS.ollama}
+            {ollamaAvailable ? '' : ' (not reachable from this server)'}
+          </option>
+          <option value="anthropic">{PROVIDER_LABELS.anthropic}</option>
+          <option value="mock">{PROVIDER_LABELS.mock}</option>
+        </select>
+      </label>
+
+      {value.provider === 'ollama' && !ollamaAvailable && !value.fallbackToClaude && (
+        <p className="upload-error">
+          Qwen isn't reachable from this server, so reviews will only include static findings. Turn on
+          the Claude fallback or pick another model.
+        </p>
+      )}
+
+      {value.provider === 'ollama' && (
+        <label className="checkbox-label">
+          <input
+            type="checkbox"
+            checked={!!value.fallbackToClaude}
+            onChange={(e) => onChange({ ...value, fallbackToClaude: e.target.checked })}
+          />
+          Fall back to Claude if Qwen is unreachable
+        </label>
+      )}
+
+      {showKey && (
+        <label>
+          Anthropic API key
+          <input
+            type="password"
+            value={value.anthropicApiKey ?? ''}
+            onChange={(e) => onChange({ ...value, anthropicApiKey: e.target.value })}
+            placeholder="sk-ant-..."
+            autoComplete="off"
+            data-1p-ignore
+            data-lpignore="true"
+            aria-describedby="anthropic-key-help"
+          />
+        </label>
+      )}
+      {showKey && (
+        <p id="anthropic-key-help" className="finding-meta">
+          Kept only in this browser tab. It is sent with each review and never saved.
+        </p>
+      )}
+    </div>
+  )
 }
 
 function SubmissionResults({ submission }: { submission: Submission }) {
@@ -69,6 +161,12 @@ function SubmissionResults({ submission }: { submission: Submission }) {
           <div>
             <h3>Review Results</h3>
             <p className="results-summary">{submission.review.summary}</p>
+            {submission.llm_provider && (
+              <p className="finding-meta">
+                Reviewed with {PROVIDER_LABELS[submission.llm_provider]}
+                {submission.llm_fallback_used && ' (Qwen was unreachable, so Claude was used)'}
+              </p>
+            )}
           </div>
         </div>
         <div className="results-header-actions">
@@ -136,10 +234,11 @@ interface FileUploadFieldProps {
   accept: string
   submissionType: 'patch' | 'diff'
   token: string
+  llm?: LlmChoice
   onResult: (submission: Submission) => void
 }
 
-function FileUploadField({ label, accept, submissionType, token, onResult }: FileUploadFieldProps) {
+function FileUploadField({ label, accept, submissionType, token, llm, onResult }: FileUploadFieldProps) {
   const [fileName, setFileName] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [uploading, setUploading] = useState(false)
@@ -163,7 +262,7 @@ function FileUploadField({ label, accept, submissionType, token, onResult }: Fil
     setUploading(true)
 
     try {
-      const result = await createSubmission(submissionType, file, token)
+      const result = await createSubmission(submissionType, file, token, llm)
       setFileName(file.name)
       onResult(result)
     } catch (err) {
@@ -181,7 +280,7 @@ function FileUploadField({ label, accept, submissionType, token, onResult }: Fil
         type="button"
         className="upload-button"
         onClick={() => inputRef.current?.click()}
-        disabled={uploading}
+        disabled={uploading || !!llmBlockReason(llm)}
       >
         {uploading ? 'Uploading...' : label}
       </button>
@@ -192,13 +291,22 @@ function FileUploadField({ label, accept, submissionType, token, onResult }: Fil
         onChange={handleChange}
         hidden
       />
+      {llmBlockReason(llm) && <p className="upload-error">{llmBlockReason(llm)}</p>}
       {fileName && <p className="upload-filename">{fileName}</p>}
       {error && <p className="upload-error">{error}</p>}
     </div>
   )
 }
 
-function GithubPanel({ token, onResult }: { token: string; onResult: (submission: Submission) => void }) {
+function GithubPanel({
+  token,
+  llm,
+  onResult,
+}: {
+  token: string
+  llm?: LlmChoice
+  onResult: (submission: Submission) => void
+}) {
   const [connected, setConnected] = useState<boolean | null>(null)
   const [patToken, setPatToken] = useState('')
   const [connecting, setConnecting] = useState(false)
@@ -254,7 +362,7 @@ function GithubPanel({ token, onResult }: { token: string; onResult: (submission
     setError(null)
     setSubmitting(true)
     try {
-      const result = await submitPullRequest(token, pull)
+      const result = await submitPullRequest(token, pull, llm)
       onResult(result)
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to submit pull request.')
@@ -331,7 +439,12 @@ function GithubPanel({ token, onResult }: { token: string; onResult: (submission
       )}
 
       {selectedPullNumber && (
-        <button type="button" className="upload-button" onClick={handleSubmit} disabled={submitting}>
+        <button
+          type="button"
+          className="upload-button"
+          onClick={handleSubmit}
+          disabled={submitting || !!llmBlockReason(llm)}
+        >
           {submitting ? 'Submitting...' : 'Submit for Review'}
         </button>
       )}
@@ -366,6 +479,29 @@ function Dashboard() {
   const [activeTab, setActiveTab] = useState<TabKey>('patch')
   const [result, setResult] = useState<Submission | null>(null)
   const [githubVisited, setGithubVisited] = useState(false)
+  const [llmOptions, setLlmOptions] = useState<LlmOptions | null>(null)
+  const [llm, setLlm] = useState<LlmChoice | undefined>(undefined)
+
+  useEffect(() => {
+    if (!token) return
+    let cancelled = false
+    // Default to local Qwen when this server can reach it, otherwise Claude.
+    Promise.resolve()
+      .then(() => getLlmOptions(token))
+      .then((options) => {
+        if (cancelled) return
+        setLlmOptions(options ?? null)
+        const ollamaUp = options?.providers?.ollama?.available ?? false
+        setLlm((current) => current ?? { provider: ollamaUp ? 'ollama' : 'anthropic' })
+      })
+      .catch(() => {
+        if (cancelled) return
+        setLlm((current) => current ?? { provider: 'anthropic' })
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [token])
 
   if (!token) return null
 
@@ -413,6 +549,8 @@ function Dashboard() {
           ))}
         </div>
 
+        <LlmPicker options={llmOptions} value={llm} onChange={setLlm} />
+
         <div className="tab-panel">
           {activeTab === 'patch' && (
             <FileUploadField
@@ -420,6 +558,7 @@ function Dashboard() {
               accept=".patch,.diff,text/plain"
               submissionType="patch"
               token={token}
+              llm={llm}
               onResult={setResult}
             />
           )}
@@ -429,12 +568,13 @@ function Dashboard() {
               accept=".diff,.patch,text/plain"
               submissionType="diff"
               token={token}
+              llm={llm}
               onResult={setResult}
             />
           )}
           {githubVisited && (
             <div hidden={activeTab !== 'github'}>
-              <GithubPanel token={token} onResult={setResult} />
+              <GithubPanel token={token} llm={llm} onResult={setResult} />
             </div>
           )}
         </div>

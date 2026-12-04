@@ -9,7 +9,19 @@ import Dashboard from './Dashboard'
 
 vi.mock('../api')
 
+// The review-model picker loads its options on mount; report Qwen as
+// reachable so the default choice (local Qwen) needs no API key.
+const LLM_OPTIONS_QWEN_UP: api.LlmOptions = {
+  server_default: 'ollama',
+  providers: {
+    ollama: { available: true, requires_key: false },
+    anthropic: { available: true, requires_key: true },
+    mock: { available: true, requires_key: false },
+  },
+}
+
 function renderDashboard() {
+  vi.mocked(api.getLlmOptions).mockResolvedValue(LLM_OPTIONS_QWEN_UP)
   localStorage.setItem('token', 'test-token')
   localStorage.setItem('user', JSON.stringify({ id: '1', username: 'alice' }))
   return render(
@@ -192,7 +204,12 @@ describe('Dashboard upload edge cases', () => {
     await userEvent.setup().click(screen.getByRole('tab', { name: /Upload Git Diff/ }))
     await upload(/Upload Git Diff File/i, 'x.diff')
     await waitFor(() =>
-      expect(api.createSubmission).toHaveBeenCalledWith('diff', expect.any(File), 'test-token'),
+      expect(api.createSubmission).toHaveBeenCalledWith(
+        'diff',
+        expect.any(File),
+        'test-token',
+        expect.objectContaining({ provider: 'ollama' }),
+      ),
     )
   })
 

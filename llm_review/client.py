@@ -172,9 +172,19 @@ class AnthropicLLMClient:
     SDK isn't installed.
     """
 
-    def __init__(self, model: str = "claude-sonnet-4-6", timeout: float = 30.0) -> None:
+    def __init__(
+        self,
+        model: str = "claude-sonnet-4-6",
+        timeout: float = 30.0,
+        *,
+        api_key: str | None = None,
+    ) -> None:
         self.model = model
         self.timeout = timeout
+        # A key supplied per request (e.g. pasted by the user in the
+        # Dashboard). None means "read $ANTHROPIC_API_KEY at call time",
+        # the original behavior. Kept private and out of any repr/log.
+        self._api_key = api_key
 
     def complete(self, system: str, user: str, *, timeout: float | None = None) -> str:
         try:
@@ -182,7 +192,7 @@ class AnthropicLLMClient:
         except ImportError as e:  # pragma: no cover
             raise LLMPermanentError("anthropic SDK not installed") from e
 
-        api_key = os.environ.get("ANTHROPIC_API_KEY")
+        api_key = self._api_key or os.environ.get("ANTHROPIC_API_KEY")
         if not api_key:
             raise LLMPermanentError("ANTHROPIC_API_KEY not set")
 
@@ -347,10 +357,11 @@ def get_llm_client() -> LLMClient:
     deployment config surfaces immediately instead of silently running
     a different client than intended.
 
-    Ollama's model/host use OllamaLLMClient's own constructor defaults:
-    no existing env var names them specifically (LLM_API_MODEL/
-    LLM_API_HOST are scoped to the standalone llm_review/api.py app, a
-    different path). Its timeout reads $OLLAMA_TIMEOUT_SECONDS, the
+    Ollama's model uses OllamaLLMClient's own constructor default
+    (LLM_API_MODEL/LLM_API_HOST are scoped to the standalone
+    llm_review/api.py app, a different path). Its host reads
+    $OLLAMA_HOST when set (e.g. a deployment pointing at an Ollama
+    server reachable over Tailscale), else localhost. Its timeout reads $OLLAMA_TIMEOUT_SECONDS, the
     same variable run_review.py and eval/run_eval.py already read --
     parsed independently here (not imported from run_review.py, which
     already imports FROM this module and would create a circular
@@ -380,18 +391,7 @@ def get_llm_client() -> LLMClient:
     choice = os.environ.get("LLM_CLIENT", "ollama").strip().lower()
 
     if choice == "ollama":
-        kwargs = {}
-        raw_timeout = os.environ.get("OLLAMA_TIMEOUT_SECONDS", "").strip()
-        if raw_timeout:
-            try:
-                kwargs["timeout"] = float(raw_timeout)
-            except ValueError:
-                print(
-                    f"Warning: OLLAMA_TIMEOUT_SECONDS={raw_timeout!r} is not "
-                    f"a valid number; using OllamaLLMClient's own default.",
-                    file=sys.stderr,
-                )
-        return OllamaLLMClient(**kwargs)
+        return OllamaLLMClient(**_ollama_kwargs_from_env())
 
     if choice == "anthropic":
         return AnthropicLLMClient()
@@ -402,6 +402,142 @@ def get_llm_client() -> LLMClient:
     raise ValueError(
         f"Unknown LLM_CLIENT={choice!r}; expected one of: ollama, anthropic, mock."
     )
+
+
+# ---- Per-review provider choice -----------------------------------------
+
+LLM_PROVIDERS = ("ollama", "anthropic", "mock")
+
+
+class LLMSelectionError(ValueError):
+    """The provider options a caller asked for can't be honored (unknown
+    provider, or Claude chosen without an API key). The message is safe
+    to show the end user -- it never contains the key itself."""
+
+
+def _ollama_kwargs_from_env() -> dict:
+    """OllamaLLMClient kwargs from $OLLAMA_HOST / $OLLAMA_TIMEOUT_SECONDS.
+    Unset or blank values are left out so the constructor's own defaults
+    apply; an invalid timeout warns and falls back rather than raising."""
+    kwargs: dict = {}
+    host = os.environ.get("OLLAMA_HOST", "").strip()
+    if host:
+        if "://" not in host:
+            # Ollama's own CLI accepts a bare host:port here; urllib doesn't.
+            host = f"http://{host}"
+        kwargs["host"] = host
+    raw_timeout = os.environ.get("OLLAMA_TIMEOUT_SECONDS", "").strip()
+    if raw_timeout:
+        try:
+            kwargs["timeout"] = float(raw_timeout)
+        except ValueError:
+            print(
+                f"Warning: OLLAMA_TIMEOUT_SECONDS={raw_timeout!r} is not "
+                f"a valid number; using OllamaLLMClient's own default.",
+                file=sys.stderr,
+            )
+    return kwargs
+
+
+class FallbackLLMClient:
+    """Tries `primary`; if it fails with any LLMError, answers the same
+    call with `fallback` instead. Built for "use my local Qwen, but if
+    Ollama isn't reachable from here, use Claude with my key."
+
+    Once the primary is known to be unusable (unreachable, or a permanent
+    error such as the model not being pulled), later calls in the same
+    review skip it, so a multi-file diff doesn't pay a connection failure
+    per file. A plain timeout doesn't mark it down -- that can be load.
+
+    One instance per review (build_llm_client builds a fresh one every
+    request), so the small bit of state here is never shared between
+    users. `fallback_used` records whether the fallback ever answered.
+    """
+
+    def __init__(self, primary: LLMClient, fallback: LLMClient) -> None:
+        self.primary = primary
+        self.fallback = fallback
+        self.primary_down = False
+        self.fallback_used = False
+
+    def complete(self, system: str, user: str, *, timeout: float | None = None) -> str:
+        if not self.primary_down:
+            try:
+                return _call_with_optional_timeout(self.primary, system, user, timeout)
+            except (LLMConnectionError, LLMPermanentError) as e:
+                self.primary_down = True
+                print(f"Primary LLM unavailable ({type(e).__name__}); using fallback.",
+                      file=sys.stderr)
+            except LLMError as e:
+                print(f"Primary LLM failed ({type(e).__name__}); using fallback.",
+                      file=sys.stderr)
+        self.fallback_used = True
+        return _call_with_optional_timeout(self.fallback, system, user, timeout)
+
+
+def _call_with_optional_timeout(client: LLMClient, system: str, user: str,
+                                timeout: float | None) -> str:
+    if timeout is None:
+        return client.complete(system, user)
+    return client.complete(system, user, timeout=timeout)
+
+
+def build_llm_client(
+    provider: str,
+    *,
+    anthropic_api_key: str | None = None,
+    fallback_to_anthropic: bool = False,
+) -> LLMClient:
+    """Per-review client for a provider the USER picked (unlike
+    get_llm_client(), which reads the server's $LLM_CLIENT once and is
+    cached). Never cached: it may carry that user's own API key.
+
+    - "anthropic" requires `anthropic_api_key` -- the user's own key.
+      $ANTHROPIC_API_KEY is deliberately NOT used here, so nobody's
+      review silently runs on the server owner's key.
+    - "ollama" with fallback_to_anthropic=True wraps Ollama in
+      FallbackLLMClient, falling back to Claude with that same key.
+    Raises LLMSelectionError on anything it can't honor.
+    """
+    choice = (provider or "").strip().lower()
+    key = (anthropic_api_key or "").strip() or None
+
+    if choice not in LLM_PROVIDERS:
+        raise LLMSelectionError(
+            f"Unknown llm_provider {provider!r}; expected one of: {', '.join(LLM_PROVIDERS)}."
+        )
+
+    if choice == "mock":
+        return MockLLMClient()
+
+    if choice == "anthropic":
+        if not key:
+            raise LLMSelectionError("Claude needs your Anthropic API key.")
+        return AnthropicLLMClient(api_key=key)
+
+    ollama = OllamaLLMClient(**_ollama_kwargs_from_env())
+    if not fallback_to_anthropic:
+        return ollama
+    if not key:
+        raise LLMSelectionError("Falling back to Claude needs your Anthropic API key.")
+    return FallbackLLMClient(ollama, AnthropicLLMClient(api_key=key))
+
+
+def check_ollama_available(timeout: float = 2.0) -> bool:
+    """Quick probe: is Ollama reachable at the configured host with the
+    configured model pulled? Used only to tell the UI whether to offer
+    Qwen; never raises."""
+    import urllib.request
+
+    kwargs = _ollama_kwargs_from_env()
+    probe = OllamaLLMClient(**{k: v for k, v in kwargs.items() if k == "host"})
+    try:
+        with urllib.request.urlopen(f"{probe.host}/api/tags", timeout=timeout) as resp:
+            tags = json.loads(resp.read())
+    except Exception:
+        return False
+    names = {m.get("name") for m in tags.get("models", []) if isinstance(m, dict)}
+    return probe.model in names
 
 
 def _static_id_for(text: str, keyword: str) -> str | None:

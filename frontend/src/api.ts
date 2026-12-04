@@ -82,12 +82,46 @@ export interface Submission {
   review?: ReviewOutput
   scan_issues?: Record<string, string>
   report?: string
+  llm_provider?: LlmProvider
+  llm_fallback_used?: boolean
+}
+
+export type LlmProvider = 'ollama' | 'anthropic' | 'mock'
+
+/** The reviewer model the user picked for one review. The API key is the
+ * user's own; it is sent with that one request and never stored. */
+export interface LlmChoice {
+  provider: LlmProvider
+  anthropicApiKey?: string
+  fallbackToClaude?: boolean
+}
+
+export interface LlmOptions {
+  server_default: string
+  providers: Record<LlmProvider, { available: boolean; requires_key: boolean }>
+}
+
+function llmFields(llm?: LlmChoice): Record<string, unknown> {
+  if (!llm) return {}
+  const fields: Record<string, unknown> = { llm_provider: llm.provider }
+  const key = llm.anthropicApiKey?.trim()
+  const usesKey = llm.provider === 'anthropic' || (llm.provider === 'ollama' && llm.fallbackToClaude)
+  if (usesKey && key) fields.anthropic_api_key = key
+  if (llm.provider === 'ollama' && llm.fallbackToClaude) fields.llm_fallback = true
+  return fields
+}
+
+export function getLlmOptions(token: string): Promise<LlmOptions> {
+  return fetch(`${API_BASE_URL}/submission/llm-options`, {
+    headers: { Authorization: `Bearer ${token}` },
+  }).then((res) => parseResponse<LlmOptions>(res))
 }
 
 export async function createSubmission(
   submissionType: 'patch' | 'diff',
   file: File,
   token: string,
+  llm?: LlmChoice,
 ): Promise<Submission> {
   const content = await file.text()
   const response = await fetch(`${API_BASE_URL}/submission`, {
@@ -101,6 +135,7 @@ export async function createSubmission(
       filename: file.name,
       size: file.size,
       content,
+      ...llmFields(llm),
     }),
   })
   return parseResponse<Submission>(response)
@@ -148,10 +183,14 @@ export function listGithubPulls(token: string, fullRepoName: string): Promise<Gi
   }).then((res) => parseResponse<GithubPullRequest[]>(res))
 }
 
-export function submitPullRequest(token: string, pull: GithubPullRequest): Promise<Submission> {
+export function submitPullRequest(
+  token: string,
+  pull: GithubPullRequest,
+  llm?: LlmChoice,
+): Promise<Submission> {
   return fetch(`${API_BASE_URL}/submission`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...authHeaders(token) },
-    body: JSON.stringify({ submission_type: 'pull_request', pr_url: pull.html_url }),
+    body: JSON.stringify({ submission_type: 'pull_request', pr_url: pull.html_url, ...llmFields(llm) }),
   }).then((res) => parseResponse<Submission>(res))
 }
