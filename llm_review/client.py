@@ -348,6 +348,107 @@ class OllamaLLMClient:
         return text
 
 
+class RemoteLLMClient:
+    """Qwen via the authenticated llm_review/api.py running on the Mac
+    that has Ollama -- for a backend (e.g. Vercel) that can't reach Ollama
+    itself. Talks only to that app's /api/llm/generate, never to Ollama's
+    port, and asks for format="review_findings" so output is constrained
+    to the same findings JSON OllamaLLMClient gets locally.
+
+    Configured by $REMOTE_LLM_API_URL (the app's public base URL, e.g. a
+    Tailscale Funnel or ngrok address for port 5100) and
+    $REMOTE_LLM_API_KEY (that app's LLM_API_KEY). Standard library only.
+    """
+
+    def __init__(self, base_url: str, api_key: str, timeout: float = 55.0) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.timeout = timeout
+        self._api_key = api_key  # private; never in repr or error messages
+        self.model = "remote"
+
+    def _request(self, path: str, *, payload: dict | None, timeout: float):
+        import urllib.request
+
+        req = urllib.request.Request(
+            f"{self.base_url}{path}",
+            data=None if payload is None else json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json", "X-LLM-API-Key": self._api_key},
+            method="GET" if payload is None else "POST",
+        )
+        return urllib.request.urlopen(req, timeout=timeout)
+
+    def complete(self, system: str, user: str, *, timeout: float | None = None) -> str:
+        import urllib.error
+
+        effective_timeout = self.timeout if timeout is None else min(self.timeout, timeout)
+        payload = {"system": system, "prompt": user, "format": "review_findings"}
+        try:
+            with self._request("/api/llm/generate", payload=payload,
+                               timeout=effective_timeout) as resp:
+                body = resp.read()
+        except TimeoutError as e:
+            raise LLMTimeout(f"Remote LLM API timed out after {effective_timeout}s") from e
+        except urllib.error.HTTPError as e:
+            code = e.code
+            if code in (401, 403):
+                raise LLMPermanentError("Remote LLM API rejected the API key") from e
+            if code == 413:
+                raise LLMPermanentError("Prompt too large for the remote LLM API") from e
+            if code == 429:
+                raise LLMTimeout("Remote LLM API rate limit reached") from e
+            if code == 504:
+                raise LLMTimeout("Remote LLM API timed out waiting for the model") from e
+            if code == 502:
+                # The app is up but Ollama behind it isn't.
+                raise LLMConnectionError("Remote LLM API reports the model is unavailable") from e
+            if code >= 500:
+                raise LLMTimeout(f"Remote LLM API server error {code}") from e
+            raise LLMPermanentError(f"Remote LLM API rejected the request ({code})") from e
+        except urllib.error.URLError as e:
+            raise LLMConnectionError(f"Could not reach the remote LLM API: {e.reason}") from e
+
+        try:
+            text = json.loads(body).get("text", "")
+        except (ValueError, AttributeError) as e:
+            raise LLMError("Remote LLM API returned a non-JSON response") from e
+        if not isinstance(text, str) or not text.strip():
+            raise LLMError("empty response from remote LLM API")
+        return text
+
+    def is_available(self, timeout: float = 3.0) -> bool:
+        try:
+            with self._request("/api/llm/health", payload=None, timeout=timeout) as resp:
+                return bool(json.loads(resp.read()).get("ok"))
+        except Exception:
+            return False
+
+
+def _remote_llm_from_env() -> RemoteLLMClient | None:
+    url = os.environ.get("REMOTE_LLM_API_URL", "").strip()
+    if not url:
+        return None
+    key = os.environ.get("REMOTE_LLM_API_KEY", "").strip()
+    if not key:
+        print("Warning: REMOTE_LLM_API_URL is set but REMOTE_LLM_API_KEY is not; "
+              "ignoring the remote LLM API.", file=sys.stderr)
+        return None
+    kwargs = {}
+    raw = os.environ.get("REMOTE_LLM_TIMEOUT_SECONDS", "").strip()
+    if raw:
+        try:
+            kwargs["timeout"] = float(raw)
+        except ValueError:
+            print(f"Warning: REMOTE_LLM_TIMEOUT_SECONDS={raw!r} is not a valid "
+                  f"number; using the default.", file=sys.stderr)
+    return RemoteLLMClient(url, key, **kwargs)
+
+
+def _qwen_client_from_env() -> LLMClient:
+    """The client behind the "ollama" (Qwen) choice: the remote API when
+    $REMOTE_LLM_API_URL/_KEY are set, else Ollama directly."""
+    return _remote_llm_from_env() or OllamaLLMClient(**_ollama_kwargs_from_env())
+
+
 @lru_cache(maxsize=1)
 def get_llm_client() -> LLMClient:
     """App-level factory: builds the LLMClient to use based on
@@ -391,7 +492,7 @@ def get_llm_client() -> LLMClient:
     choice = os.environ.get("LLM_CLIENT", "ollama").strip().lower()
 
     if choice == "ollama":
-        return OllamaLLMClient(**_ollama_kwargs_from_env())
+        return _qwen_client_from_env()
 
     if choice == "anthropic":
         return AnthropicLLMClient()
@@ -515,7 +616,7 @@ def build_llm_client(
             raise LLMSelectionError("Claude needs your Anthropic API key.")
         return AnthropicLLMClient(api_key=key)
 
-    ollama = OllamaLLMClient(**_ollama_kwargs_from_env())
+    ollama = _qwen_client_from_env()
     if not fallback_to_anthropic:
         return ollama
     if not key:
@@ -524,10 +625,15 @@ def build_llm_client(
 
 
 def check_ollama_available(timeout: float = 2.0) -> bool:
-    """Quick probe: is Ollama reachable at the configured host with the
-    configured model pulled? Used only to tell the UI whether to offer
-    Qwen; never raises."""
+    """Quick probe: can Qwen be used right now? Asks the remote API's
+    /api/llm/health when $REMOTE_LLM_API_URL is set, else checks that
+    Ollama is reachable with the model pulled. Used only to tell the UI
+    whether to offer Qwen; never raises."""
     import urllib.request
+
+    remote = _remote_llm_from_env()
+    if remote is not None:
+        return remote.is_available()
 
     kwargs = _ollama_kwargs_from_env()
     probe = OllamaLLMClient(**{k: v for k, v in kwargs.items() if k == "host"})
