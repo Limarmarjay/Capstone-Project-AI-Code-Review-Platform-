@@ -1,5 +1,6 @@
 anthropic>=0.39.0
 bandit==1.9.4
+ruff==0.17.6
 blinker==1.9.0
 click==8.5.0
 colorama==0.4.6
