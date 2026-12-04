@@ -10,6 +10,7 @@ instead of parsing the same content twice across two separate requests.
 from __future__ import annotations
 
 import logging
+import os
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -37,7 +38,13 @@ from services.submission_analysis import (  # noqa: E402
     SubmissionAnalysisError,
     analyze_parsed_submission,
 )
-from llm_review.client import get_llm_client  # noqa: E402
+from llm_review.client import (  # noqa: E402
+    FallbackLLMClient,
+    LLMSelectionError,
+    build_llm_client,
+    check_ollama_available,
+    get_llm_client,
+)
 
 log = logging.getLogger(__name__)
 
@@ -204,6 +211,45 @@ def _fail_review(review_id, summary):
     )
 
 
+
+def _llm_client_from_request(body: dict):
+    """Returns (client, provider_label). With no 'llm_provider' in the body
+    the server default ($LLM_CLIENT, get_llm_client) is used, unchanged.
+    Otherwise builds a per-review client from the user's choice and, for
+    Claude, the user's own 'anthropic_api_key'. The key is used for this
+    request only: it's never written to Mongo, logged, or echoed back.
+    Raises LLMSelectionError with a user-safe message."""
+    provider = body.get('llm_provider')
+    if provider is None:
+        return get_llm_client(), None
+    if not isinstance(provider, str):
+        raise LLMSelectionError("'llm_provider' must be a string.")
+    api_key = body.get('anthropic_api_key')
+    if api_key is not None and not isinstance(api_key, str):
+        raise LLMSelectionError("'anthropic_api_key' must be a string.")
+    fallback = body.get('llm_fallback', False)
+    if not isinstance(fallback, bool):
+        raise LLMSelectionError("'llm_fallback' must be true or false.")
+    client = build_llm_client(provider, anthropic_api_key=api_key, fallback_to_anthropic=fallback)
+    return client, provider.strip().lower()
+
+
+@submission_bp.get('/llm-options')
+@require_auth
+def llm_options():
+    """What the review model picker can offer. Qwen is only 'available'
+    when the backend can reach Ollama (localhost or $OLLAMA_HOST) with
+    the model pulled; Claude always is, but needs the user's own key."""
+    return jsonify({
+        'server_default': os.environ.get('LLM_CLIENT', 'ollama').strip().lower(),
+        'providers': {
+            'ollama': {'available': check_ollama_available(), 'requires_key': False},
+            'anthropic': {'available': True, 'requires_key': True},
+            'mock': {'available': True, 'requires_key': False},
+        },
+    })
+
+
 @submission_bp.post('')
 @require_auth
 def create():
@@ -236,6 +282,12 @@ def create():
         ingest_kwargs = {'patch_text': content}
 
     filename = (secure_filename(raw_filename) if isinstance(raw_filename, str) else '') or 'submission.patch'
+
+    # Validate the model choice before anything is ingested or stored.
+    try:
+        llm_client, llm_provider = _llm_client_from_request(body)
+    except LLMSelectionError as e:
+        return jsonify({'error': str(e)}), 400
 
     object_id = ObjectId()
     submission_id = str(object_id)
@@ -293,7 +345,7 @@ def create():
             submission_id=submission_id,
             submission_type=submission_type,
             filename=filename,
-            client=get_llm_client(),
+            client=llm_client,
         )
     except SubmissionAnalysisError as exc:
         log.info('Submission analysis rejected: %s', exc)
@@ -319,6 +371,11 @@ def create():
     response_body['review'] = review_output
     response_body['scan_issues'] = scan_issues
     response_body['report'] = report_text
+    if llm_provider is not None:
+        response_body['llm_provider'] = llm_provider
+        response_body['llm_fallback_used'] = (
+            isinstance(llm_client, FallbackLLMClient) and llm_client.fallback_used
+        )
     response_body['inline_comments'] = [
         {
             'file': finding.get('file_path'),

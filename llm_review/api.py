@@ -26,6 +26,7 @@ from collections import deque
 from flask import Blueprint, Flask, current_app, jsonify, request
 
 from .client import (
+    FINDINGS_RESPONSE_SCHEMA,
     LLMConnectionError,
     LLMError,
     LLMPermanentError,
@@ -43,6 +44,13 @@ RATE_LIMIT_PER_MINUTE = 10
 RATE_LIMIT_WINDOW_SECONDS = 60.0
 
 DEFAULT_SYSTEM_PROMPT = "You are a helpful assistant."
+
+# Optional "format" values a caller can request. Omitted = free text, the
+# original behavior other teams rely on. "review_findings" constrains the
+# output to the review pipeline's findings JSON, so the code-review
+# backend (RemoteLLMClient) gets the same structured output it gets from
+# Ollama locally.
+RESPONSE_FORMATS = {"review_findings": FINDINGS_RESPONSE_SCHEMA}
 
 
 class RateLimiter:
@@ -121,13 +129,20 @@ def generate():
     if not isinstance(system, str):
         return jsonify({"error": "'system' must be a string if provided."}), 400
 
+    response_format = body.get("format")
+    if response_format is not None and response_format not in RESPONSE_FORMATS:
+        return jsonify({
+            "error": f"'format' must be one of: {', '.join(sorted(RESPONSE_FORMATS))}."
+        }), 400
+    json_schema = RESPONSE_FORMATS.get(response_format)
+
     if len(prompt) + len(system) > MAX_INPUT_CHARS:
         return jsonify({"error": f"Input exceeds the {MAX_INPUT_CHARS}-character limit."}), 413
 
     client: OllamaLLMClient = current_app.config["LLM_CLIENT"]
     start = time.monotonic()
     try:
-        text = client.complete(system, prompt, json_schema=None)
+        text = client.complete(system, prompt, json_schema=json_schema)
     except LLMPermanentError:
         current_app.logger.exception("LLM generate failed: permanent error")
         return jsonify({"error": "The language model is unavailable."}), 502
@@ -155,6 +170,35 @@ def generate():
             "latency_seconds": round(latency, 3),
         }
     )
+
+
+@generate_bp.get("/health")
+def health():
+    """Is the model ready? Lets the code-review backend show Qwen as
+    available without spending a generate call. Auth required (it reveals
+    the model name and whether this Mac is up); not rate-limited, since it
+    never touches the model itself -- only Ollama's model list."""
+    if not _check_auth():
+        return jsonify({"error": "Missing or invalid API key."}), 401
+
+    import json as _json
+    import urllib.request
+
+    client = current_app.config["LLM_CLIENT"]
+    host = getattr(client, "host", None)
+    model = getattr(client, "model", None)
+    ready = False
+    if host and model:
+        try:
+            with urllib.request.urlopen(f"{host}/api/tags", timeout=2.0) as resp:
+                tags = _json.loads(resp.read())
+            ready = any(
+                isinstance(m, dict) and m.get("name") == model
+                for m in tags.get("models", [])
+            )
+        except Exception:
+            ready = False
+    return jsonify({"ok": ready, "model": model}), (200 if ready else 503)
 
 
 def create_app() -> Flask:

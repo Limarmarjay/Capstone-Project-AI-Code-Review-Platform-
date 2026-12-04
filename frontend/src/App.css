@@ -1037,3 +1037,21 @@ select:focus {
     padding: 2rem 1.25rem 1.6rem;
   }
 }
+
+/* Review model picker (Dashboard) */
+.llm-picker {
+  max-width: 560px;
+  margin-bottom: 1rem;
+  padding: 1.1rem 1.25rem;
+}
+
+.llm-picker .checkbox-label {
+  flex-direction: row;
+  align-items: center;
+  gap: 0.5rem;
+  font-weight: 500;
+}
+
+.llm-picker .checkbox-label input {
+  width: auto;
+}

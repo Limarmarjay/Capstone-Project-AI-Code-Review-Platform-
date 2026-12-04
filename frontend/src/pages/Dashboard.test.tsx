@@ -8,7 +8,19 @@ import Dashboard from './Dashboard'
 
 vi.mock('../api')
 
+// The review-model picker loads its options on mount; report Qwen as
+// reachable so the default choice (local Qwen) needs no API key.
+const LLM_OPTIONS_QWEN_UP: api.LlmOptions = {
+  server_default: 'ollama',
+  providers: {
+    ollama: { available: true, requires_key: false },
+    anthropic: { available: true, requires_key: true },
+    mock: { available: true, requires_key: false },
+  },
+}
+
 function renderDashboard() {
+  vi.mocked(api.getLlmOptions).mockResolvedValue(LLM_OPTIONS_QWEN_UP)
   localStorage.setItem('token', 'test-token')
   localStorage.setItem('user', JSON.stringify({ id: '1', username: 'alice' }))
   return render(
@@ -73,7 +85,12 @@ describe('Dashboard upload flow', () => {
     renderDashboard()
     await uploadFile(/Upload Patch File/i, 'diff --git a/hello.py b/hello.py', 'hello.patch')
 
-    await waitFor(() => expect(api.createSubmission).toHaveBeenCalledWith('patch', expect.any(File), 'test-token'))
+    await waitFor(() => expect(api.createSubmission).toHaveBeenCalledWith(
+        'patch',
+        expect.any(File),
+        'test-token',
+        expect.objectContaining({ provider: 'ollama' }),
+      ))
     expect(api.createSubmission).toHaveBeenCalledTimes(1)
     expect(await screen.findByText('hello.patch')).toBeInTheDocument()
     expect(await screen.findByText(/Score: 95\/100/)).toBeInTheDocument()
@@ -237,6 +254,7 @@ describe('Dashboard GitHub panel', () => {
     expect(api.submitPullRequest).toHaveBeenCalledWith(
       'test-token',
       expect.objectContaining({ number: 42 }),
+      expect.objectContaining({ provider: 'ollama' }),
     )
     expect(await screen.findByText(/Score: 88\/100/)).toBeInTheDocument()
   })

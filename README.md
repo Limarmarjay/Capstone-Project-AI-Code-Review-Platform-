@@ -89,13 +89,57 @@ Everything depends on the `LLMClient` protocol in `llm_review/client.py`.
 model, use `AnthropicLLMClient`, or add an OpenAI client with the same
 `complete(system, user)` method — no other file changes.
 
+## Choosing the model per review
+
+The Dashboard has a **Review model** picker, sent with each review:
+
+| Choice | Needs | Notes |
+|---|---|---|
+| Qwen2.5-Coder (Ollama) | Ollama reachable from the backend | Default when `GET /api/submission/llm-options` reports it available |
+| Claude | The user's own Anthropic API key | Pasted in the Dashboard, sent with that review only, never stored or logged. The server's `ANTHROPIC_API_KEY` is never used for a user-picked review |
+| Mock | Nothing | Offline demo output |
+
+With Qwen selected, **Fall back to Claude if Qwen is unreachable** wraps it in
+`FallbackLLMClient`: if Ollama can't be reached (or the model isn't pulled),
+that review is answered by Claude with the user's key, and the result says so
+(`llm_fallback_used`). Requests without `llm_provider` behave exactly as before
+(`$LLM_CLIENT`).
+
+The backend reaches Ollama at `$OLLAMA_HOST` (default `http://localhost:11434`).
+Only point it at a private network the backend is already on. See below for
+why port 11434 must never be exposed publicly.
+
+### Qwen on the deployed site (Vercel)
+
+Vercel can't reach Ollama on the Mac, so the backend instead calls the
+authenticated `llm_review/api.py` (below) through a public HTTPS tunnel to
+**port 5100 only**:
+
+1. On the Mac: `ollama serve`, then `python -m llm_review.api` (leave
+   `LLM_API_HOST=127.0.0.1`; the tunnel connects locally).
+2. Expose port 5100: `tailscale funnel 5100` (or `ngrok http 5100`). Note the
+   `https://…` URL.
+3. In Vercel's environment variables: `REMOTE_LLM_API_URL=<that URL>`,
+   `REMOTE_LLM_API_KEY=<the Mac's LLM_API_KEY>`, `REMOTE_LLM_TIMEOUT_SECONDS=45`,
+   `LLM_REVIEW_BUDGET_SECONDS=45`. Redeploy.
+
+The backend then asks `GET /api/llm/health` whether Qwen is ready, and the
+Dashboard offers Qwen only while the Mac is awake with both processes
+running. When it isn't, users pick Claude, or use "Fall back to Claude".
+Limits come from the API: 20,000 characters per file prompt and 10 calls a
+minute (one call per file). Large diffs are better reviewed with Claude.
+
 ## External access to the local model
 
 `llm_review/api.py` is a **standalone Flask app**, separate from
 `backend/app` entirely, exposing the locally-running Ollama model
 (`qwen2.5-coder:7b` by default) to other projects as a plain prompt-in,
 text-out API. It does not run the review pipeline or send any review
-prompt -- it's a thin passthrough for free-text generation.
+prompt -- it's a thin passthrough for free-text generation. (The
+code-review backend's `RemoteLLMClient` also uses it, sending
+`"format": "review_findings"` to get findings JSON; callers that omit
+`format` get plain text as before. `GET /api/llm/health` reports whether the
+model is ready.)
 
 ```bash
 cp .env.example .env     # fill in LLM_API_KEY (required -- the app
