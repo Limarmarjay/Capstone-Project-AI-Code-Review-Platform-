@@ -87,6 +87,29 @@ def test_pull_request_submission_is_parsed_via_stored_token(client, auth, monkey
     assert stored['content'] is None
 
 
+def test_pull_request_review_does_not_clone_repo(client, auth, monkeypatch):
+    """A private repo (or a host without git) can't be cloned without
+    credentials. The review only needs the API diff, so it must not try —
+    previously this raised an uncaught RepositoryError and returned a 500."""
+    _connect_github(client, auth, monkeypatch)
+    _stub_pr_fetch(monkeypatch)
+
+    @contextmanager
+    def failing_clone(url, ref='HEAD'):
+        raise repository.RepositoryError('git fetch failed: Repository not found.')
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(repository, 'ingest_remote_repo', failing_clone)
+
+    resp = client.post(
+        '/api/submission',
+        json={'submission_type': 'pull_request', 'pr_url': PR_URL},
+        headers=auth['headers'],
+    )
+    assert resp.status_code == 201
+    assert resp.get_json()['review']['review_status'] == 'completed'
+
+
 def test_pull_request_fetch_failure_blocks_submission(client, auth, monkeypatch):
     _connect_github(client, auth, monkeypatch)
 

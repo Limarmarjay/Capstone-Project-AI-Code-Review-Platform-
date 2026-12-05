@@ -41,15 +41,20 @@ def ingest_submission(
     base_ref: str | None = None,
     head_ref: str | None = None,
     github_token: str | None = None,
+    checkout_pr: bool = True,
 ) -> Iterator[IngestionResult]:
     """
     Exactly one of (pr_url), (patch_text), or (repo_url/repo_path + refs)
     should be provided — this mirrors the "Pull Request? / Patch file? /
     git diff" branch in the flowchart. Yields an IngestionResult; cleans up
     any temp checkout on exit.
+
+    checkout_pr=False skips cloning the PR head: callers that only need the
+    diff text (the web backend) avoid an unauthenticated git clone, which
+    fails for private repos and on hosts without git.
     """
     if pr_url:
-        yield from _ingest_pull_request(pr_url, github_token)
+        yield from _ingest_pull_request(pr_url, github_token, checkout=checkout_pr)
     elif patch_text is not None:
         yield _ingest_patch_file(patch_text)
     elif repo_url or repo_path:
@@ -96,7 +101,9 @@ def _ingest_git_diff(
         )
 
 
-def _ingest_pull_request(pr_url: str, github_token: str | None) -> Iterator[IngestionResult]:
+def _ingest_pull_request(
+    pr_url: str, github_token: str | None, checkout: bool = True
+) -> Iterator[IngestionResult]:
     """'GitHub Repository Handling' branch: connected check -> fetch PR diff -> checkout for static checks."""
     if not github_client.check_github_connected(github_token):
         raise IngestionError(
@@ -107,6 +114,21 @@ def _ingest_pull_request(pr_url: str, github_token: str | None) -> Iterator[Inge
     pr_ref = github_client.parse_pr_url(pr_url)
     pr_ref = github_client.fetch_pr_metadata(pr_ref, github_token)
     diff_text = github_client.fetch_pr_diff(pr_ref, github_token)
+    repo_ref = f"{pr_ref.owner}/{pr_ref.repo}#{pr_ref.number}"
+    metadata = {"pr_number": pr_ref.number, "owner": pr_ref.owner, "repo": pr_ref.repo}
+
+    if not checkout:
+        yield IngestionResult(
+            input_type=InputType.PULL_REQUEST,
+            diff_text=diff_text,
+            repo_ref=repo_ref,
+            base_ref=pr_ref.base_sha or "base",
+            head_ref=pr_ref.head_sha or "head",
+            repo_path=None,
+            metadata=metadata,
+        )
+        return
+
     clone_url = github_client.clone_url_for_pr(pr_ref)
 
     # Check out the PR head so static checks have real files to inspect.

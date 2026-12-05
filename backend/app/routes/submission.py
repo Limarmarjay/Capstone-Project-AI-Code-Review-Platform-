@@ -32,7 +32,7 @@ for _path in (_REPO_ROOT, _REPO_ROOT / 'Static_checks_and_sec_rules'):
     if str(_path) not in sys.path:
         sys.path.insert(0, str(_path))
 
-from repo_diff_pipeline import github_client, ingestion, validation  # noqa: E402
+from repo_diff_pipeline import github_client, ingestion, repository, validation  # noqa: E402
 from repo_diff_pipeline.diff_parser import DiffParseError, parse_diff  # noqa: E402
 from services.submission_analysis import (  # noqa: E402
     SubmissionAnalysisError,
@@ -272,7 +272,14 @@ def create():
 
         content = None
         raw_filename = pr_url
-        ingest_kwargs = {'pr_url': pr_url, 'github_token': decrypt_token(connection['token'])}
+        # The review only needs the diff from the GitHub API, not a clone of
+        # the repo (an unauthenticated clone fails for private repos and on
+        # Vercel, where git isn't installed).
+        ingest_kwargs = {
+            'pr_url': pr_url,
+            'github_token': decrypt_token(connection['token']),
+            'checkout_pr': False,
+        }
     else:
         content = body.get('content')
         if not isinstance(content, str):
@@ -325,7 +332,7 @@ def create():
                     'head_ref': ingested.head_ref,
                     'files': _file_summary(parsed.files),
                 })
-    except (ingestion.IngestionError, github_client.GitHubError) as e:
+    except (ingestion.IngestionError, github_client.GitHubError, repository.RepositoryError) as e:
         record.update({'status': 'blocked', 'block_reason': str(e)})
 
     # 'submission' is done once ingestion/parsing is settled — its status
